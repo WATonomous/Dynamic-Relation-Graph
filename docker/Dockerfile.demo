@@ -1,0 +1,72 @@
+# DRG: A Dynamic Relation Graph for Unified Prior-Online Environment Modeling
+# in Urban Autonomous Driving (ICRA 2022) -- replication image.
+# ROS 1 Melodic (Ubuntu 18.04), CPU only, no GPU needed.
+#
+# The upstream docker/Dockerfile.drg clones WATonomous' private map repository
+# (git.uwaterloo.ca/WATonomous/map_data) and two unused repos (icmaker,
+# liblanelet). This image builds the same catkin workspace without them and
+# runs a headless demo on a synthetic Lanelet2 map generated at run time
+# (docker/demo/make_map.py): a 200 m two-lane road.
+#
+# Build (from the repository root):
+#   docker build --progress=plain -t osrr/watonomous__drg:demo -f docker/Dockerfile.demo .
+#
+# Run the demo (starts roscore, lanelet_service, env_model and
+# rviz_lanelet_destination_bridge, feeds simulated online observations and
+# checks the local reference line that the DRG produces; prints
+# "[demo] RESULT: PASS|FAIL"):
+#   docker run --rm --name osrr_drg -e NVIDIA_VISIBLE_DEVICES=void osrr/watonomous__drg:demo
+#
+# Options (env): ROS_MASTER_PORT=11311, DEMO_OUT=<dir for map + JSON results>
+FROM ros:melodic-ros-core
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential git ca-certificates \
+        python-catkin-tools python-rosdep \
+        ros-melodic-lanelet2 ros-melodic-lanelet2-python \
+        ros-melodic-astuff-sensor-msgs ros-melodic-derived-object-msgs \
+        ros-melodic-autoware-lanelet2-msgs ros-melodic-autoware-msgs \
+        ros-melodic-tf ros-melodic-tf2-ros ros-melodic-tf2-geometry-msgs \
+        ros-melodic-geographic-msgs ros-melodic-nav-msgs ros-melodic-visualization-msgs \
+        ros-melodic-roslaunch ros-melodic-rostopic \
+        libgeographic-dev libpugixml-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CATKIN_WS=/opt/catkin_ws
+# Autoware.AI lanelet2_extension (+ its build deps), pinned to release 1.14.0
+# (same version as the released autoware_lanelet2_msgs).
+RUN mkdir -p ${CATKIN_WS}/src && cd /tmp && \
+    git clone --depth 1 -b 1.14.0 https://github.com/Autoware-AI/common.git && \
+    mv common/lanelet2_extension common/autoware_build_flags common/amathutils_lib ${CATKIN_WS}/src/ && \
+    rm -rf /tmp/common
+
+COPY src/ros_msgs ${CATKIN_WS}/src/ros_msgs
+COPY src/pp_env_model ${CATKIN_WS}/src/pp_env_model
+
+# Remaining system dependencies (roslint, eigen, ...) via rosdep, as upstream does.
+# Skipped keys: hdmap_processing (listed in pp_env_model/package.xml) is a
+# WATonomous-internal package that the code does not use; geographiclib now
+# resolves to libgeographiclib-dev, which does not exist on Ubuntu 18.04
+# (libgeographic-dev is installed above instead).
+RUN apt-get update && \
+    (rosdep init || true) && \
+    rosdep update --include-eol-distros --rosdistro melodic && \
+    rosdep install --from-paths ${CATKIN_WS}/src --ignore-src -y --rosdistro melodic \
+        --skip-keys "hdmap_processing geographiclib" && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG JOBS=3
+WORKDIR ${CATKIN_WS}
+RUN . /opt/ros/melodic/setup.sh && \
+    catkin config --extend /opt/ros/melodic --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    catkin build -j${JOBS} -p1 --no-status && \
+    rm -rf build logs
+
+COPY docker/demo /opt/demo
+RUN chmod 755 /opt/demo/*.sh /opt/demo/*.py && \
+    useradd --create-home --uid 1000 drg
+
+USER drg
+WORKDIR /home/drg
+CMD ["/opt/demo/run_demo.sh"]
